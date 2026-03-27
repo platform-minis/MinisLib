@@ -82,6 +82,19 @@ void MinisIoT::onCommand(MinisCommandCallback cb) {
     _commandCb = cb;
 }
 
+void MinisIoT::addEntity(MinisEntity* entity) {
+    if (entity) _entities[entity->id()] = entity;
+}
+
+void MinisIoT::addExtension(const char* extType, MinisExtCallback cb) {
+    _extensions[extType] = cb;
+    char buf[192];
+    snprintf(buf, sizeof(buf), "minis/%s/%s/ext/%s/req", _userId, _deviceId, extType);
+    _extReqTopics[extType] = buf;
+    snprintf(buf, sizeof(buf), "minis/%s/%s/ext/%s/res", _userId, _deviceId, extType);
+    _extResTopics[extType] = buf;
+}
+
 void MinisIoT::setHeartbeatInterval(uint32_t seconds) {
     _heartbeatSec = seconds;
 }
@@ -178,6 +191,36 @@ bool MinisIoT::sendTelemetry(const MinisMetric& metric,
     return sendTelemetry(&metric, 1, battery, rssi);
 }
 
+// ─── Hello ────────────────────────────────────────────────────────────────────
+
+bool MinisIoT::sendHello() {
+    if (!_connected) return false;
+
+    JsonDocument doc;
+    doc["uptime"] = millis() / 1000UL;
+
+    if (!_extensions.empty()) {
+        JsonArray exts = doc["extensions"].to<JsonArray>();
+        for (const auto& kv : _extensions) {
+            JsonObject e = exts.add<JsonObject>();
+            e["type"]    = kv.first.c_str();
+            e["enabled"] = true;
+        }
+    }
+
+    if (!_entities.empty()) {
+        JsonArray ents = doc["entities"].to<JsonArray>();
+        for (const auto& kv : _entities) {
+            JsonObject e = ents.add<JsonObject>();
+            kv.second->toJsonObject(e);
+        }
+    }
+
+    char buf[512];
+    serializeJson(doc, buf, sizeof(buf));
+    return _publish(_topicHello, buf);
+}
+
 // ─── Heartbeat ────────────────────────────────────────────────────────────────
 
 bool MinisIoT::sendHeartbeat(float battery) {
@@ -195,12 +238,39 @@ bool MinisIoT::sendHeartbeat(float battery) {
 
 // ─── Command ACK ─────────────────────────────────────────────────────────────
 
+bool MinisIoT::extRespond(const char* extType, const char* id, bool ok,
+                           const char* dataJson, const char* errorCode,
+                           const char* errorMsg) {
+    if (!_connected) return false;
+    auto it = _extResTopics.find(extType);
+    if (it == _extResTopics.end()) return false;
+
+    JsonDocument doc;
+    doc["id"] = id;
+    doc["ok"] = ok;
+    if (ok && dataJson && dataJson[0] != '\0') {
+        JsonDocument data;
+        if (!deserializeJson(data, dataJson)) {
+            doc["data"] = data.as<JsonObjectConst>();
+        }
+    }
+    if (!ok && (errorCode || errorMsg)) {
+        JsonObject err = doc["error"].to<JsonObject>();
+        if (errorCode) err["code"]    = errorCode;
+        if (errorMsg)  err["message"] = errorMsg;
+    }
+
+    char buf[512];
+    serializeJson(doc, buf, sizeof(buf));
+    return _publish(it->second.c_str(), buf);
+}
+
 bool MinisIoT::ackCommand(const char* id, bool success, const char* reason) {
     if (!_connected) return false;
 
     JsonDocument doc;
     doc["id"]     = id;
-    doc["status"] = success ? "EXECUTED" : "FAILED";
+    doc["status"] = success ? "ACKNOWLEDGED" : "FAILED";
     if (!success && reason) doc["reason"] = reason;
 
     char buf[256];
@@ -227,6 +297,8 @@ const char* MinisIoT::clientId() const {
 void MinisIoT::_buildTopics() {
     snprintf(_topicTelemetry,  sizeof(_topicTelemetry),
              "minis/%s/%s/telemetry",   _userId, _deviceId);
+    snprintf(_topicHello,      sizeof(_topicHello),
+             "minis/%s/%s/hello",       _userId, _deviceId);
     snprintf(_topicHeartbeat,  sizeof(_topicHeartbeat),
              "minis/%s/%s/heartbeat",   _userId, _deviceId);
     snprintf(_topicCommand,    sizeof(_topicCommand),
@@ -314,8 +386,26 @@ bool MinisIoT::_publish(const char* topic, const char* payload, int qos) {
 void MinisIoT::_handleMessage(const char* topic, const char* data, int dataLen) {
     _log("MSG [%s] %.*s", topic, dataLen, data);
 
+    // ── Extension request ─────────────────────────────────────────────────────
+    for (const auto& kv : _extReqTopics) {
+        if (kv.second == topic) {
+            auto cbIt = _extensions.find(kv.first);
+            if (cbIt == _extensions.end()) return;
+
+            JsonDocument doc;
+            if (deserializeJson(doc, data, dataLen)) return;
+
+            const char* id = doc["id"] | "";
+            const char* op = doc["op"] | "";
+            JsonObjectConst params = doc.as<JsonObjectConst>();
+            _log("EXT [%s] op=%s id=%s", kv.first.c_str(), op, id);
+            cbIt->second(id, op, params);
+            return;
+        }
+    }
+
+    // ── Command ───────────────────────────────────────────────────────────────
     if (strcmp(topic, _topicCommand) != 0) return;
-    if (!_commandCb) return;
 
     JsonDocument doc;
     DeserializationError err = deserializeJson(doc, data, dataLen);
@@ -324,11 +414,27 @@ void MinisIoT::_handleMessage(const char* topic, const char* data, int dataLen) 
         return;
     }
 
-    const char* id      = doc["id"]   | "";
-    const char* name    = doc["name"] | "";
-    JsonObjectConst pl  = doc["payload"].as<JsonObjectConst>();
+    const char* id     = doc["id"]   | "";
+    const char* name   = doc["name"] | "";
+    JsonObjectConst pl = doc["payload"].as<JsonObjectConst>();
 
-    _commandCb(id, name, pl);
+    // Entity commands: auto-dispatch + auto-ack, skip user callback
+    auto entityIt = _entities.find(name);
+    if (entityIt != _entities.end()) {
+        _log("ENTITY CMD [%s] id=%s", name, id);
+        try {
+            entityIt->second->handleCommand(pl);
+            ackCommand(id, true);
+        } catch (...) {
+            ackCommand(id, false, "entity handleCommand threw");
+        }
+        return;
+    }
+
+    // User-defined command callback
+    if (_commandCb) {
+        _commandCb(id, name, pl);
+    }
 }
 
 // ─── Private: logging ────────────────────────────────────────────────────────
@@ -356,10 +462,13 @@ void MinisIoT::_mqttEventHandler(void* arg, esp_event_base_t /*base*/,
         case MQTT_EVENT_CONNECTED:
             self->_connected = true;
             self->_log("MQTT connected");
-            // Subscribe to command topic (QoS 1)
             esp_mqtt_client_subscribe(client, self->_topicCommand, 1);
             self->_log("Subscribed: %s", self->_topicCommand);
-            // Reset heartbeat timer so first heartbeat fires after the interval
+            for (const auto& kv : self->_extReqTopics) {
+                esp_mqtt_client_subscribe(client, kv.second.c_str(), 1);
+                self->_log("Subscribed ext: %s", kv.second.c_str());
+            }
+            self->sendHello();
             self->_lastHeartbeatMs = millis();
             break;
 

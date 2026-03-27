@@ -29,9 +29,12 @@
 #include <ArduinoJson.h>
 #include <functional>
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <queue>
 #include <string>
+
+#include "MinisEntities.h"
 
 // ─── MinisMetric ─────────────────────────────────────────────────────────────
 /**
@@ -58,6 +61,19 @@ struct MinisMetric {
     static MinisMetric Bool (const char* key, bool value);
     static MinisMetric Str  (const char* key, const char* value);
 };
+
+// ─── Extension callback ────────────────────────────────────────────────────────
+/**
+ * Called when MyCastle sends an extension request to this device.
+ *
+ * @param id     Request UUID — pass to extRespond()
+ * @param op     Operation name  (e.g. "key_press", "click")
+ * @param params Operation parameters as JSON object
+ *
+ * Always call extRespond(id, ...) after processing.
+ */
+using MinisExtCallback =
+    std::function<void(const char* id, const char* op, JsonObjectConst params)>;
 
 // ─── Command callback ─────────────────────────────────────────────────────────
 /**
@@ -102,6 +118,35 @@ public:
      * Always call ackCommand() after processing.
      */
     void onCommand(MinisCommandCallback cb);
+
+    /**
+     * Register an IoT entity.
+     *
+     * Entities are announced in the hello message so MyCastle renders the
+     * appropriate UI controls. Writable entities (MinisSwitch, MinisNumber,
+     * MinisButton, MinisSelect) intercept incoming commands whose name matches
+     * the entity id and call the entity callback — no manual ackCommand() needed.
+     *
+     * Read-only entities (MinisSensor, MinisBinarySensor) are only metadata
+     * declarations; their values must be reported via sendTelemetry() using
+     * the entity id as the metric key.
+     *
+     * The caller retains ownership — the entity must outlive MinisIoT.
+     * Typical usage: declare entities as global variables.
+     *
+     * @param entity  Pointer to a MinisEntity (or subclass) instance.
+     */
+    void addEntity(MinisEntity* entity);
+
+    /**
+     * Register a device-side extension handler.
+     * Call before begin(). The extension is announced in hello and
+     * subscribed automatically on every MQTT connect.
+     *
+     * @param extType  Extension type string, e.g. "vkbd", "vmouse"
+     * @param cb       Callback invoked when a request arrives
+     */
+    void addExtension(const char* extType, MinisExtCallback cb);
 
     /**
      * Heartbeat interval in seconds (default: 60).
@@ -155,6 +200,15 @@ public:
     bool sendTelemetry(const MinisMetric& metric,
                        float battery = NAN, int rssi = 0);
 
+    // ── Hello ─────────────────────────────────────────────────────────────────
+
+    /**
+     * Announce device presence to MyCastle on connect.
+     * Called automatically after every successful MQTT connection.
+     * Immediately sets device status to ONLINE on the server side.
+     */
+    bool sendHello();
+
     // ── Heartbeat ─────────────────────────────────────────────────────────────
 
     /**
@@ -176,6 +230,22 @@ public:
      * @param reason  Error description (only used when success == false)
      */
     bool ackCommand(const char* id, bool success = true, const char* reason = nullptr);
+
+    /**
+     * Publish the response for an extension request.
+     * MUST be called after every extension callback, even on failure.
+     *
+     * @param extType   Extension type string (must match addExtension call)
+     * @param id        Request UUID (from the callback)
+     * @param ok        true → success, false → failure
+     * @param dataJson  Optional result JSON string, e.g. "{\"x\":100,\"y\":200}"
+     * @param errorCode Error code string (only used when ok == false)
+     * @param errorMsg  Error description (only used when ok == false)
+     */
+    bool extRespond(const char* extType, const char* id, bool ok,
+                    const char* dataJson  = nullptr,
+                    const char* errorCode = nullptr,
+                    const char* errorMsg  = nullptr);
 
     // ── Status ────────────────────────────────────────────────────────────────
 
@@ -202,6 +272,7 @@ private:
 
     // ── Derived strings ───────────────────────────────────────────────────────
     char _topicTelemetry [128];
+    char _topicHello     [128];
     char _topicHeartbeat [128];
     char _topicCommand   [128];
     char _topicCommandAck[128];
@@ -226,8 +297,18 @@ private:
     uint32_t _lastHeartbeatMs      = 0;
     uint32_t _lastWifiReconnectMs  = 0;
 
-    // ── Callback ──────────────────────────────────────────────────────────────
+    // ── Callbacks ────────────────────────────────────────────────────────────
     MinisCommandCallback _commandCb;
+
+    // entityId → entity pointer (not owned)
+    std::map<std::string, MinisEntity*> _entities;
+
+    // extType → callback
+    std::map<std::string, MinisExtCallback> _extensions;
+    // extType → req topic string  (minis/{user}/{device}/ext/{type}/req)
+    std::map<std::string, std::string>      _extReqTopics;
+    // extType → res topic string
+    std::map<std::string, std::string>      _extResTopics;
 
     // ── Private helpers ───────────────────────────────────────────────────────
     void _buildTopics();

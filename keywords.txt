@@ -5,6 +5,13 @@
 MinisIoT	KEYWORD1
 MinisMetric	KEYWORD1
 MinisCommandCallback	KEYWORD1
+MinisEntity	KEYWORD1
+MinisSensor	KEYWORD1
+MinisBinarySensor	KEYWORD1
+MinisSwitch	KEYWORD1
+MinisNumber	KEYWORD1
+MinisButton	KEYWORD1
+MinisSelect	KEYWORD1
 
 #######################################
 # Methods and Functions (KEYWORD2)
@@ -16,9 +23,12 @@ setWifi	KEYWORD2
 onCommand	KEYWORD2
 setHeartbeatInterval	KEYWORD2
 setDebug	KEYWORD2
+addEntity	KEYWORD2
 sendTelemetry	KEYWORD2
 sendHeartbeat	KEYWORD2
 ackCommand	KEYWORD2
+handleCommand	KEYWORD2
+toJsonObject	KEYWORD2
 isConnected	KEYWORD2
 brokerUri	KEYWORD2
 clientId	KEYWORD2
